@@ -19,13 +19,12 @@ class SourceConfig(BaseModel):
     station_config: str = "configs/stations/sant_joan_despi.yaml"
     variant: str = "long"
     processed: str = "data/processed"
-    interim: str = "data/interim"
     xema_root: str = "data/raw/xema"
 
 
 class Network(BaseModel):
     label: str
-    kind: Literal["aca_long", "xema", "union"]
+    kind: Literal["aca_long", "xema", "union"]  # aca_long: the gauges of the reference dataset
     min_coverage: float = Field(0.85, gt=0, le=1)
     of: list[str] = Field(default_factory=list)  # for kind = union
 

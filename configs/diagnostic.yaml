@@ -16,7 +16,6 @@ source:
   station_config: configs/stations/sant_joan_despi.yaml
   variant: long               # non-rain features, folds and LightGBM parameters come from it
   processed: data/processed
-  interim: data/interim
   xema_root: data/raw/xema
 
 outputs: outputs
@@ -29,7 +28,7 @@ start: "2009-10-01"
 networks:
   aca9:
     label: 9 ACA gauges (published model)
-    kind: aca_long            # the ACA gauges of the `long` variant (long_inputs.csv)
+    kind: aca_long            # the gauges of the `long` dataset (its rain_st_* columns)
   xema:
     label: XEMA (Meteocat)
     kind: xema

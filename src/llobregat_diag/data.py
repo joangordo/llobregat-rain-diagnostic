@@ -189,22 +189,41 @@ def coverage(s: pd.Series) -> float:
 # --------------------------------------------------------------------------- #
 # From the reference project
 # --------------------------------------------------------------------------- #
-def _network_gauges(
-    cfg: DiagConfig, scfg, proc_interim: Path, xema_root: Path, grid: pd.DatetimeIndex, start
-) -> dict[str, pd.DataFrame]:
-    from llobregat.dataset import rain_aca_30min, rain_xema_30min, selected_inputs
+GAUGE_30MIN = re.compile(r"^rain_st_(.+)_sum_0p5h$")
 
-    long_var = scfg.variant(cfg.source.variant)
+
+def gauges_from_dataset(data: pd.DataFrame) -> pd.DataFrame:
+    """30-min rain of each gauge of a reference dataset.
+
+    The reference dataset keeps, for each gauge of the variant, the column
+    rain_st_<code>_sum_0p5h: the sum over one 30-min step, i.e. the 30-min rain itself
+    (NaN where the gauge has no reading). The gauges of the published model are read from
+    there, so `data/interim` is not needed.
+    """
+    cols = {m.group(1): c for c in data.columns if (m := GAUGE_30MIN.match(c))}
+    return pd.DataFrame({code: data[c].astype(float) for code, c in cols.items()})
+
+
+def _network_gauges(
+    cfg: DiagConfig, scfg, data: pd.DataFrame, xema_root: Path, grid: pd.DatetimeIndex, start
+) -> dict[str, pd.DataFrame]:
+    from llobregat.dataset import rain_xema_30min
+
     period = grid >= start
     out: dict[str, pd.DataFrame] = {}
     for name, net in cfg.networks.items():
         if net.kind == "aca_long":
-            sel = selected_inputs(proc_interim, long_var)
-            codes = sel.loc[sel["kind"] == "rain_aca", "name"].tolist()
-            df = pd.DataFrame(
-                {c: rain_aca_30min(proc_interim, c).reindex(grid) for c in codes}, index=grid
-            )
+            df = gauges_from_dataset(data).reindex(grid)
+            if df.empty:
+                raise SystemExit(
+                    "The reference dataset has no per-gauge rain columns (rain_st_*_sum_0p5h)"
+                )
         elif net.kind == "xema":
+            if not (xema_root / "readings").exists():
+                raise SystemExit(
+                    f"Missing {xema_root / 'readings'}: download the XEMA history in the "
+                    "reference project (llobregat xema data, see README)"
+                )
             cols = {}
             for st in scfg.rain.xema_stations:
                 s = rain_xema_30min(xema_root, st, scfg).reindex(grid)
@@ -216,7 +235,8 @@ def _network_gauges(
             df = pd.DataFrame(cols, index=grid)
         else:
             continue
-        log.info("%s: %d gauges %s", name, df.shape[1], list(df.columns))
+        cov_net = {c: round(coverage(df.loc[period, c]), 3) for c in df.columns}
+        log.info("%s: %d gauges, coverage %s", name, df.shape[1], cov_net)
         out[name] = df
     for name, net in cfg.networks.items():
         if net.kind == "union":
@@ -234,7 +254,6 @@ def build_from_project(cfg: DiagConfig) -> DiagData:
     scfg = load_station_config(project / cfg.source.station_config)
     var = scfg.variant(cfg.source.variant)
     proc = project / cfg.source.processed
-    interim = project / cfg.source.interim
     xema_root = project / cfg.source.xema_root
     data, _ = load_dataset(proc, scfg, var)
 
@@ -269,7 +288,7 @@ def build_from_project(cfg: DiagConfig) -> DiagData:
 
     # Rain of each network, from 60 days before the start up to the hold-out (excluded)
     grid = pd.date_range(start - WARMUP, holdout_start - step, freq=step)
-    gauges = _network_gauges(cfg, scfg, interim, xema_root, grid, start)
+    gauges = _network_gauges(cfg, scfg, data, xema_root, grid, start)
     rain = {}
     for name, g in gauges.items():
         if g.empty:
