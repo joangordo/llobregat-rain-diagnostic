@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Llobregat rain diagnostic: rain gauges or model as the limit of flood-peak forecasts"
+authors:
+  - family-names: "Gordó Guardia"
+    given-names: "Joan"
+    affiliation: "Universitat de Barcelona"
+version: "0.1.0"
+license: MIT
+repository-code: "https://github.com/joangordo/llobregat-rain-diagnostic"
+keywords:
+  - hydrology
+  - flood forecasting
+  - rain gauge density
+  - GR4H
+  - LightGBM
+  - XEMA
+  - Llobregat

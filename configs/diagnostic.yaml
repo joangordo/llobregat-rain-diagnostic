@@ -1,0 +1,126 @@
+# What limits the flood-peak forecasts at Sant Joan Despí: the rain gauges or the model?
+#
+# Three questions on the same 15-20 largest floods of the cross-validation years:
+#   1. Density of rain observation: oracle (perfect future rain) with the 9 ACA gauges of the
+#      published model against the same oracle with the XEMA stations of the Meteocat.
+#   2. Model structure: a conceptual rainfall-runoff model (GR4H) driven by observed rain,
+#      against the LightGBM oracle with the same rain.
+#   3. (control) The same LightGBM without future rain, with each network.
+#
+# Paths are relative to the repository root. The reference project is expected next to this
+# one (../llobregat-flood-forecasting) with its `long` dataset already built and the XEMA and
+# ACA rain already downloaded (see README, "Quick start").
+
+source:
+  project_dir: ../llobregat-flood-forecasting
+  station_config: configs/stations/sant_joan_despi.yaml
+  variant: long               # non-rain features, folds and LightGBM parameters come from it
+  processed: data/processed
+  interim: data/interim
+  xema_root: data/raw/xema
+
+outputs: outputs
+
+# XEMA in the open data portal starts in 2009: every arm uses this same period, so the only
+# difference between arms is the rain. Data stop before the hold-out of the reference project
+# (it is never read: the cut is checked when the data are built).
+start: "2009-10-01"
+
+networks:
+  aca9:
+    label: 9 ACA gauges (published model)
+    kind: aca_long            # the ACA gauges of the `long` variant (long_inputs.csv)
+  xema:
+    label: XEMA (Meteocat)
+    kind: xema
+    min_coverage: 0.85        # same rule as the reference variants, over the period above
+  # both:                     # optional: union of the two networks
+  #   label: ACA + XEMA
+  #   kind: union
+  #   of: [aca9, xema]
+
+# Sub-basins and approximate areas (as llobregat-nwp-forecasting): the basin rain is the
+# area-weighted mean of the sub-basins that have gauges in each network.
+subbasin_areas_km2:
+  alt_llobregat: 900
+  cardener: 1350
+  llobregat_mitja: 1000
+  anoia: 925
+  baix_llobregat: 500
+  riera_de_rubi: 120
+
+horizons_h: [3, 6, 12, 24]
+
+# LightGBM arms: <network>_<mode>. mode: past = only rain up to t (the published model);
+# oracle = + observed rain in (t, t + w] for windows w <= h (a perfect rain forecast)
+lgbm_arms: [aca9_past, aca9_oracle, xema_past, xema_oracle]
+future_windows_h: [1, 3, 6, 12, 24]
+max_rounds: 3000
+keep_future_rain: true        # the source selection never drops the oracle rain
+
+# GR4H arms: one per network, driven by the observed basin rain up to the target time
+gr4h:
+  networks: [aca9, xema]
+  # Basin at Sant Joan Despí (4,908 km²) minus the catchments of la Baells and Llosa del
+  # Cavall/Sant Ponç (about 500 km² each, approximate). Their observed releases (daily mean
+  # of the previous day, as in the reference dataset) are added to the simulated flow.
+  area_km2: 3900
+  add_reservoir_outflow: true
+  # Potential evapotranspiration: Oudin's formula with a monthly temperature climatology of
+  # the basin (approximate, °C, January to December) and a daylight-shaped hourly profile.
+  # For flood peaks it only matters through the moisture state before the storm.
+  latitude: 41.9
+  monthly_temperature_c: [5.0, 6.5, 9.5, 12.0, 16.0, 20.5, 23.5, 23.0, 19.0, 14.5, 9.0, 5.5]
+  # Calibration on the training years of each fold (never on the test years)
+  objective: nse              # nse | kge | nse_sqrt
+  warmup_days: 365           # spin-up: the first year is run once before the period
+  bounds:                     # X1 mm, X2 mm/h, X3 mm, X4 h
+    x1: [10, 3000]
+    x2: [-3, 3]
+    x3: [5, 1500]
+    x4: [1, 96]
+  maxiter: 40
+  popsize: 12
+  seed: 0
+  # Forecast mode: simulated flow × the ratio obs/sim at issue time t, raised to exp(-h / tau);
+  # tau is chosen per horizon on the training years
+  tau_grid_h: [1, 2, 3, 6, 12, 24, 48, 96]
+
+episodes:
+  n: 20                       # the largest independent floods of the period
+  threshold_m3s: null         # null: the warning threshold of the reference (q99 of the period)
+  min_separation_h: 24        # a new flood starts only after 24 h below the threshold
+  window_before_h: 48         # scored window around the peak (target time)
+  window_after_h: 48
+  min_complete: 0.9           # windows with less observed flow are skipped
+  n_groups: 5                 # floods grouped by hydrological year; each group is predicted by
+                              # models trained on the other years
+  gap_days: 7
+  inner_val_years: 2
+
+# Pre-registered (written before any result on real data): how the two questions are answered
+decision:
+  horizons_h: [6, 12]
+  metric: abs_log_peak_ratio  # |log(predicted peak / observed peak)|, per flood
+  min_win_share: 0.6          # the better arm must win in at least 60 % of floods...
+  # ...and the 95 % bootstrap interval of the mean difference must exclude zero
+  # observation: does the same perfect rain forecast reach the peaks better when the rain is
+  #   observed with the XEMA network instead of the 9 ACA gauges?
+  # structure: with the same observed rain, does GR4H reach them better than the LightGBM
+  #   oracle? Asked for each network; the model is a limit if the answer is yes for either.
+  questions:
+    observation:
+      better: xema_oracle
+      worse: aca9_oracle
+    structure_aca9:
+      better: gr4h_aca9_corrected
+      worse: aca9_oracle
+    structure_xema:
+      better: gr4h_xema_corrected
+      worse: xema_oracle
+
+evaluation:
+  n_boot: 2000
+  seed: 0
+  level: 0.95
+  figure_horizon_h: 6
