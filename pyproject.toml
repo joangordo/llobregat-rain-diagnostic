@@ -1,6 +1,6 @@
 [project]
 name = "llobregat-rain-diagnostic"
-version = "0.1.0"
+version = "0.2.0"
 description = "What limits flood-peak forecasts on the Llobregat River: the rain gauges or the model? Oracle with XEMA vs oracle with 9 ACA gauges, and GR4H with observed rain, on the largest floods"
 readme = "README.md"
 license = { text = "MIT" }

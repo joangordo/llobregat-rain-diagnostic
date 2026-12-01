@@ -5,6 +5,7 @@ times t whose target time t + h falls in the window of one of the group's floods
 current and future flow observed and every input of every arm available. All arms are scored
 on exactly these rows.
 
+  persistence                      the flow at t (reference)
   LightGBM arms <network>_past     the published procedure, rain of the network up to t
                 <network>_oracle   + the observed rain of the network in (t, t + w], w <= h
   GR4H arms     gr4h_<network>_sim        simulation with the observed basin rain
@@ -148,13 +149,45 @@ class GR4HRunner:
 # --------------------------------------------------------------------------- #
 # Runs
 # --------------------------------------------------------------------------- #
-def fingerprint(cfg: DiagConfig, data: DiagData, ep: pd.DataFrame) -> str:
+KINDS = ("persistence", "lgbm", "gr4h")
+# Settings that do not change the predictions of each kind of arm
+_IRRELEVANT = {
+    "persistence": {"lgbm_arms", "max_rounds", "keep_future_rain", "gr4h"},
+    "lgbm": {"gr4h"},
+    "gr4h": {"lgbm_arms", "max_rounds", "keep_future_rain"},
+}
+
+
+def fingerprint(cfg: DiagConfig, data: DiagData, ep: pd.DataFrame, kind: str) -> str:
+    """Hash of everything that can change the predictions of one kind of arm. Each kind has
+    its own, so changing the GR4H settings does not throw away the LightGBM models."""
     payload = cfg.model_dump(mode="json")
-    for k in ("lgbm_arms", "evaluation", "decision"):  # do not change the predictions
+    drop = {"evaluation", "decision", "horizons_h", "persistence", *_IRRELEVANT[kind]}
+    for k in drop:
         payload.pop(k, None)
     payload["data"] = [data.source, len(data.base), str(data.index.min()), str(data.index.max())]
     payload["episodes"] = ep["episode"].tolist()
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _check_fingerprints(cfg: DiagConfig, data: DiagData, ep: pd.DataFrame, out: Path) -> set:
+    """Delete the saved pieces of a kind whose settings or data changed.
+
+    Without a fingerprint file for a kind (first run of this version), its saved pieces are
+    adopted as they are: delete them by hand if their settings changed.
+    """
+    reset = set()
+    for kind in KINDS:
+        f = out / f"fingerprint_{kind}.txt"
+        fp = fingerprint(cfg, data, ep, kind)
+        if f.exists() and f.read_text(encoding="utf-8").strip() != fp:
+            log.warning("%s: settings or data changed since the last run, starting again", kind)
+            for d in (out / "pieces").glob("*"):
+                if d.is_dir() and split_arm(d.name)[0] == kind:
+                    shutil.rmtree(d)
+            reset.add(kind)
+        f.write_text(fp, encoding="utf-8")
+    return reset
 
 
 def _piece(out: Path, arm: str, h: float, fold: GroupFold) -> Path:
@@ -174,13 +207,7 @@ def run(
     ep = select_episodes(cfg, data)
     ep.to_csv(out / "episodes.csv", index=False)
     folds = folds_for(cfg, data, ep)
-    fp = fingerprint(cfg, data, ep)
-    fp_file = out / "fingerprint.txt"
-    if fp_file.exists() and fp_file.read_text(encoding="utf-8").strip() != fp:
-        log.warning("Configuration or data changed since the last run: starting again")
-        shutil.rmtree(out / "pieces", ignore_errors=True)
-        (out / "run.json").unlink(missing_ok=True)
-    fp_file.write_text(fp, encoding="utf-8")
+    reset = _check_fingerprints(cfg, data, ep, out)
     all_arms = cfg.arm_names
     todo_arms = arms or all_arms
     unknown = set(todo_arms) - set(all_arms)
@@ -190,6 +217,8 @@ def run(
     inp = Inputs(cfg, data)
     g4 = GR4HRunner(cfg, data)
     info = _load_info(out) if not force else {}
+    if "gr4h" in reset:
+        info.pop("gr4h", None)
     info.setdefault("gr4h", {})
     q = data.q
     log.info(
@@ -228,7 +257,9 @@ def run(
                 f.parent.mkdir(parents=True, exist_ok=True)
                 t0 = time.perf_counter()
                 kind, net, mode = split_arm(arm)
-                if kind == "lgbm":
+                if kind == "persistence":
+                    pred = base.assign(arm=arm, pred=base["q_now"].to_numpy())
+                elif kind == "lgbm":
                     X = inp.X(arm, h)
                     model = fit_point(
                         X, y, q, masks, data.params(h), cfg.max_rounds, cfg.keep_future_rain
@@ -280,7 +311,6 @@ def run(
                 _save_info(out, info)
     meta = {
         "created": datetime.now(UTC).isoformat(timespec="seconds"),
-        "fingerprint": fp,
         "source": data.source,
         "period": [str(data.index.min()), str(data.index.max())],
         "holdout_start": str(data.holdout_start),

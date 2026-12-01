@@ -57,6 +57,10 @@ future_windows_h: [1, 3, 6, 12, 24]
 max_rounds: 3000
 keep_future_rain: true        # the source selection never drops the oracle rain
 
+# Reference arm: the flow observed at t as the forecast for t + h. An arm that does not beat
+# it on a metric says nothing on that metric.
+persistence: true
+
 # GR4H arms: one per network, driven by the observed basin rain up to the target time
 gr4h:
   networks: [aca9, xema]
@@ -70,8 +74,10 @@ gr4h:
   # For flood peaks it only matters through the moisture state before the storm.
   latitude: 41.9
   monthly_temperature_c: [5.0, 6.5, 9.5, 12.0, 16.0, 20.5, 23.5, 23.0, 19.0, 14.5, 9.0, 5.5]
-  # Calibration on the training years of each fold (never on the test years)
-  objective: nse              # nse | kge | nse_sqrt
+  # Calibration on the training years of each fold (never on the test years). KGE, not NSE:
+  # NSE lets the calibration trade the peaks for the low flows (v1 reached ~1/4 of the
+  # peaks); KGE penalises a simulation with too little variability directly.
+  objective: kge              # kge | nse | nse_sqrt
   warmup_days: 365           # spin-up: the first year is run once before the period
   bounds:                     # X1 mm, X2 mm/h, X3 mm, X4 h
     x1: [10, 3000]
@@ -97,12 +103,19 @@ episodes:
   gap_days: 7
   inner_val_years: 2
 
-# Pre-registered (written before any result on real data): how the two questions are answered
+# Pre-registered (v2, written before running it): how the two questions are answered
 decision:
   horizons_h: [6, 12]
-  metric: abs_log_peak_ratio  # |log(predicted peak / observed peak)|, per flood
+  # Peak on time: the highest forecast for the target times within ±2 h of the observed
+  # peak (each issued h hours before), over the observed peak; the metric is |log| of it.
+  # Unlike the plain peak ratio (v1), copying the observed peak h hours late scores badly.
+  metric: abs_log_peak_on_time
+  peak_tolerance_h: 2
   min_win_share: 0.6          # the better arm must win in at least 60 % of floods...
   # ...and the 95 % bootstrap interval of the mean difference must exclude zero
+  # Validity of the structure questions: the pure GR4H simulation must reach, as a median,
+  # at least half of the peaks on time; otherwise the lumped GR4H cannot answer them
+  gr4h_min_sim_peak: 0.5
   # observation: does the same perfect rain forecast reach the peaks better when the rain is
   #   observed with the XEMA network instead of the 9 ACA gauges?
   # structure: with the same observed rain, does GR4H reach them better than the LightGBM

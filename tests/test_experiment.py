@@ -18,6 +18,8 @@ def test_end_to_end_on_the_synthetic_basin(synth, tmp_path):
     # Targets in a flood window and issue times before them
     assert ((pred["target_time"] - pred.index).dt.total_seconds() / 3600 == pred["h"]).all()
     assert (pred.loc[pred["arm"] == "gr4h_xema_corrected", "pred"] >= 0).all()
+    per = pred[pred["arm"] == "persistence"]
+    assert (per["pred"] == per["q_now"]).all()
 
     res = evaluate.run(cfg, tmp_path)
     assert set(res["answers"]) == {"observation", "structure_aca9", "structure_xema"}
@@ -32,3 +34,10 @@ def test_end_to_end_on_the_synthetic_basin(synth, tmp_path):
     experiment.run(cfg, synth, tmp_path)
     after = {f: f.stat().st_mtime for f in (tmp_path / "pieces").rglob("*.parquet")}
     assert before == after
+
+    # Changing a GR4H setting only throws away the GR4H pieces
+    cfg.gr4h.objective = "nse"
+    lgbm_before = {f: t for f, t in after.items() if "gr4h_" not in str(f)}
+    experiment.run(cfg, synth, tmp_path, arms=["persistence"])
+    left = {f: f.stat().st_mtime for f in (tmp_path / "pieces").rglob("*.parquet")}
+    assert left == lgbm_before

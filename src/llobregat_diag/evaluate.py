@@ -2,8 +2,12 @@
 
 Per arm, horizon and flood (series by target time inside the flood window):
 
-  peak_ratio           predicted peak / observed peak (1 = right magnitude)
-  abs_log_peak_ratio   |log(peak_ratio)|: the decision metric (symmetric in over/under)
+  peak_on_time         highest forecast for the target times within ±tolerance of the
+                       observed peak (each issued h hours before) / observed peak
+  abs_log_peak_on_time |log(peak_on_time)|: the decision metric (v2)
+  peak_ratio           highest forecast anywhere in the window / observed peak. Not a
+                       decision metric: copying the observed peak h hours late scores 1
+                       (the mistake of v1)
   peak_timing_h        time of the predicted peak minus time of the observed peak
   nse, rmse            over the window
 
@@ -14,6 +18,11 @@ the units: 15-20 numbers), share of floods won and a Wilcoxon signed-rank test.
 A question is answered YES when, at one of the decision horizons, the interval of the mean
 difference excludes zero AND the candidate wins at least `min_win_share` of the floods, and
 at the other decision horizons the mean difference is not negative.
+
+A structure question (GR4H against the oracle) is only answered if the pure GR4H simulation
+is credible: its median peak_on_time must reach `gr4h_min_sim_peak` at every decision
+horizon. Otherwise the answer is NOT ANSWERABLE: a GR4H that does not reproduce the floods
+by itself cannot tell whether a model with physics would.
 """
 
 from __future__ import annotations
@@ -29,8 +38,13 @@ from llobregat_diag.config import DiagConfig
 
 log = logging.getLogger("evaluate")
 
-METRICS = ("abs_log_peak_ratio", "peak_ratio", "peak_timing_h", "nse", "rmse")
-LOWER_IS_BETTER = {"abs_log_peak_ratio": True, "rmse": True, "nse": False}
+LOWER_IS_BETTER = {
+    "abs_log_peak_on_time": True,
+    "abs_log_peak_ratio": True,
+    "rmse": True,
+    "nse": False,
+}
+NOT_ANSWERABLE = "NOT ANSWERABLE"
 
 
 def common_rows(pred: pd.DataFrame) -> pd.DataFrame:
@@ -45,7 +59,11 @@ def common_rows(pred: pd.DataFrame) -> pd.DataFrame:
     return pred[keep]
 
 
-def episode_scores(pred: pd.DataFrame) -> pd.DataFrame:
+def _abs_log(r: float) -> float:
+    return abs(float(np.log(r))) if np.isfinite(r) and r > 0 else np.nan
+
+
+def episode_scores(pred: pd.DataFrame, tolerance_h: float = 2) -> pd.DataFrame:
     rows = []
     for (arm, h, ep), g in pred.groupby(["arm", "h", "episode"], sort=True):
         g = g.sort_values("target_time")
@@ -56,6 +74,9 @@ def episode_scores(pred: pd.DataFrame) -> pd.DataFrame:
         o, p, t = o[ok], p[ok], pd.DatetimeIndex(g["target_time"].to_numpy()[ok])
         po, pp = o.max(), p.max()
         ratio = pp / po if po > 0 else np.nan
+        t_peak = t[o.argmax()]
+        near = np.abs((t - t_peak) / pd.Timedelta(hours=1)) <= tolerance_h + 1e-9
+        on_time = p[near].max() / po if po > 0 else np.nan
         sst = np.sum((o - o.mean()) ** 2)
         rows.append(
             {
@@ -65,8 +86,10 @@ def episode_scores(pred: pd.DataFrame) -> pd.DataFrame:
                 "n": int(ok.sum()),
                 "peak_obs": po,
                 "peak_pred": pp,
+                "peak_on_time": on_time,
+                "abs_log_peak_on_time": _abs_log(on_time),
                 "peak_ratio": ratio,
-                "abs_log_peak_ratio": abs(np.log(ratio)) if ratio > 0 else np.nan,
+                "abs_log_peak_ratio": _abs_log(ratio),
                 "peak_timing_h": (t[p.argmax()] - t[o.argmax()]) / pd.Timedelta(hours=1),
                 "nse": 1 - np.sum((p - o) ** 2) / sst if sst > 0 else np.nan,
                 "rmse": float(np.sqrt(np.mean((p - o) ** 2))),
@@ -80,11 +103,12 @@ def summary_by_arm(sc: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame(
         {
             "floods": g.size(),
-            "mean_abs_log_peak_ratio": g["abs_log_peak_ratio"].mean(),
-            "median_peak_ratio": g["peak_ratio"].median(),
-            "share_peak_within_25pct": g["peak_ratio"].apply(
+            "mean_abs_log_peak_on_time": g["abs_log_peak_on_time"].mean(),
+            "median_peak_on_time": g["peak_on_time"].median(),
+            "share_on_time_within_25pct": g["peak_on_time"].apply(
                 lambda r: float(((r >= 0.75) & (r <= 1.25)).mean())
             ),
+            "median_peak_ratio": g["peak_ratio"].median(),
             "median_peak_timing_h": g["peak_timing_h"].median(),
             "median_nse": g["nse"].median(),
             "median_rmse": g["rmse"].median(),
@@ -147,10 +171,26 @@ def answer(rows: list[dict], min_win: float) -> str:
 
 
 def verdict(answers: dict[str, str]) -> tuple[str, str]:
-    """(observation, structure): the model is a limit if any `structure*` question is YES."""
+    """(observation, structure). The model is a limit if any `structure*` question is YES;
+    the structure is UNKNOWN if no structure question could be answered."""
     obs = "YES" if answers.get("observation") == "YES" else "NO"
     struct = [v for k, v in answers.items() if k.startswith("structure")]
-    return obs, ("YES" if "YES" in struct else "NO")
+    if "YES" in struct:
+        return obs, "YES"
+    if struct and all(v.startswith(NOT_ANSWERABLE) for v in struct):
+        return obs, "UNKNOWN"
+    return obs, "NO"
+
+
+def gr4h_validity(sc: pd.DataFrame, net: str, horizons: list[float], min_peak: float):
+    """Median peak_on_time of the pure GR4H simulation of a network at each horizon, and
+    whether it reaches `min_peak` at all of them."""
+    arm = f"gr4h_{net}_sim"
+    med = {
+        h: float(sc[(sc["arm"] == arm) & (sc["h"] == h)]["peak_on_time"].median()) for h in horizons
+    }
+    ok = all(np.isfinite(v) and v >= min_peak for v in med.values())
+    return ok, med
 
 
 def run(cfg: DiagConfig, out: Path) -> dict:
@@ -158,7 +198,7 @@ def run(cfg: DiagConfig, out: Path) -> dict:
     if not f.exists():
         raise SystemExit(f"Missing {f}: run `llobregat-diag run` first")
     pred = common_rows(pd.read_parquet(f))
-    sc = episode_scores(pred)
+    sc = episode_scores(pred, cfg.decision.peak_tolerance_h)
     sc.to_csv(out / "scores_by_flood.csv", index=False)
     summ = summary_by_arm(sc)
     summ.to_csv(out / "summary_by_arm.csv", index=False)
@@ -178,8 +218,23 @@ def run(cfg: DiagConfig, out: Path) -> dict:
             if r["decision_horizon"]:
                 rows.append(r)
         answers[name] = answer(rows, dec.min_win_share)
+        kind_net = qn.better.removeprefix("gr4h_").rsplit("_", 1)[0]
+        if name.startswith("structure") and qn.better.startswith("gr4h_"):
+            ok, med = gr4h_validity(sc, kind_net, dec.horizons_h, dec.gr4h_min_sim_peak)
+            if not ok:
+                shown = ", ".join(f"{v:.2f} at +{h:g} h" for h, v in med.items())
+                answers[name] = (
+                    f"{NOT_ANSWERABLE} (the GR4H simulation reaches a median of {shown} of "
+                    f"the peaks; at least {dec.gr4h_min_sim_peak:g} is needed)"
+                )
     # Secondary comparisons (not part of the decision)
     extra_pairs = []
+    if "persistence" in arms:
+        extra_pairs += [
+            (a, "persistence")
+            for a in sorted(arms)
+            if a != "persistence" and (a.endswith("_oracle") or a.endswith("_corrected"))
+        ]
     for net in {a.rsplit("_", 1)[0] for a in arms if not a.startswith("gr4h_")}:
         if {f"{net}_oracle", f"{net}_past"} <= arms:
             extra_pairs.append((f"{net}_oracle", f"{net}_past"))
@@ -221,6 +276,11 @@ INTERPRETATION = {
     ("NO", "NO"): "Neither the denser network nor GR4H reaches the peaks clearly better: the "
     "limit is elsewhere (few large floods to learn from, the rain forecast itself, or the "
     "question: a calibrated probability of exceeding the warning threshold).",
+    ("YES", "UNKNOWN"): "The denser network helps. The lumped GR4H does not reproduce the "
+    "floods, so whether a model with physics would help stays open.",
+    ("NO", "UNKNOWN"): "The denser network does not help clearly. The lumped GR4H does not "
+    "reproduce the floods, so whether a model with physics would help stays open (a "
+    "semi-distributed model, or another conceptual model, would be needed to answer it).",
 }
 
 
@@ -241,6 +301,10 @@ def summary_text(cfg, summ, cmp, answers, ep, info) -> str:
     lines += ["", "## Answers (pre-registered rule)", ""]
     for name, qn in cfg.decision.questions.items():
         lines.append(f"- **{name}** ({qn.better} better than {qn.worse}?): **{answers[name]}**")
+    lines.append(
+        f"\nDecision metric: {cfg.decision.metric} (peak within ±"
+        f"{cfg.decision.peak_tolerance_h:g} h of the observed one)."
+    )
     key = verdict(answers)
     if all(a not in ("not run", "no data") for a in answers.values()):
         lines += ["", INTERPRETATION[key]]
@@ -249,14 +313,19 @@ def summary_text(cfg, summ, cmp, answers, ep, info) -> str:
             for k, v in answers.items()
             if k.startswith("structure_") and v == "YES"
         ]
-        if key[1] == "YES" and len(nets) < sum(k.startswith("structure_") for k in answers):
+        others = [
+            k.removeprefix("structure_")
+            for k in answers
+            if k.startswith("structure_") and k.removeprefix("structure_") not in nets
+        ]
+        if key[1] == "YES" and others:
             lines.append(
-                f"GR4H only beats the oracle with the rain of: {', '.join(nets)}. "
-                "The hybrid model would need that network."
+                f"GR4H beats the oracle only with the rain of {', '.join(nets)} "
+                f"(not with {', '.join(others)})."
             )
     lines += [
         "",
-        "## Paired comparisons (decision metric |log peak ratio|; d > 0: first arm better)",
+        "## Paired comparisons (decision metric; d > 0: first arm better)",
         "",
         "| question | arms | h | floods | mean d [95 % CI] | wins | Wilcoxon p |",
         "|---|---|---|---|---|---|---|",
@@ -275,15 +344,17 @@ def summary_text(cfg, summ, cmp, answers, ep, info) -> str:
         "",
         "## By arm",
         "",
-        "| arm | h | floods | mean abs log peak ratio | median peak ratio | "
-        "peak within ±25 % | median timing (h) | median NSE |",
-        "|---|---|---|---|---|---|---|---|",
+        "| arm | h | floods | mean abs log peak on time | median peak on time | "
+        "on time within ±25 % | median peak anywhere | median timing (h) | median NSE |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for _, r in summ.sort_values(["h", "arm"]).iterrows():
         lines.append(
-            f"| {r['arm']} | {r['h']:g} | {r['floods']} | {_f(r['mean_abs_log_peak_ratio'], 3)} | "
-            f"{_f(r['median_peak_ratio'])} | {_f(100 * r['share_peak_within_25pct'], 0)} % | "
-            f"{_f(r['median_peak_timing_h'], 1)} | {_f(r['median_nse'])} |"
+            f"| {r['arm']} | {r['h']:g} | {r['floods']} | "
+            f"{_f(r['mean_abs_log_peak_on_time'], 3)} | {_f(r['median_peak_on_time'])} | "
+            f"{_f(100 * r['share_on_time_within_25pct'], 0)} % | "
+            f"{_f(r['median_peak_ratio'])} | {_f(r['median_peak_timing_h'], 1)} | "
+            f"{_f(r['median_nse'])} |"
         )
     g4 = {k: v for k, v in info.get("gr4h", {}).items() if isinstance(v, dict)}
     if g4:
@@ -294,10 +365,26 @@ def summary_text(cfg, summ, cmp, answers, ep, info) -> str:
             "| network/group | X1 mm | X2 mm/h | X3 mm | X4 h | score |",
             "|---|---|---|---|---|---|",
         ]
+        bounds = cfg.gr4h.bounds
+        at_bound = []
         for k, v in g4.items():
+            hit = [
+                p
+                for p in ("x1", "x2", "x3", "x4")
+                if min(abs(v[p] - bounds[p][0]), abs(v[p] - bounds[p][1]))
+                < 0.01 * (bounds[p][1] - bounds[p][0])
+            ]
+            mark = " ⚠ " + ", ".join(hit) if hit else ""
+            at_bound += [f"{k}: {p}" for p in hit]
             lines.append(
                 f"| {k} | {v['x1']:.0f} | {v['x2']:.3f} | {v['x3']:.0f} | {v['x4']:.1f} | "
-                f"{v['objective']} {v['score_train']:.3f} |"
+                f"{v['objective']} {v['score_train']:.3f}{mark} |"
             )
+        if at_bound:
+            lines += [
+                "",
+                f"⚠ {len(at_bound)} parameters at a bound of the search: the model is pushed "
+                "against its limits, a sign that it does not fit this basin well.",
+            ]
     lines.append("")
     return "\n".join(lines)

@@ -94,6 +94,7 @@ def cmd_figures(cfg: DiagConfig, args) -> None:
         cfg.out_path / "figures",
         cfg.decision.horizons_h,
         cfg.evaluation.figure_horizon_h,
+        cfg.decision.peak_tolerance_h,
     )
     print(f"{len(files)} figures in {cfg.out_path / 'figures'}")
 

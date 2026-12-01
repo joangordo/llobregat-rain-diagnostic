@@ -9,6 +9,7 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 MODES = ("past", "oracle")
+PERSISTENCE = "persistence"
 GR4H_OUTPUTS = ("sim", "corrected")
 
 
@@ -37,7 +38,7 @@ class GR4HConfig(BaseModel):
     monthly_temperature_c: list[float] = Field(
         default_factory=lambda: [5.0, 6.5, 9.5, 12, 16, 20.5, 23.5, 23, 19, 14.5, 9, 5.5]
     )
-    objective: Literal["nse", "kge", "nse_sqrt"] = "nse"
+    objective: Literal["nse", "kge", "nse_sqrt"] = "kge"
     warmup_days: int = Field(365, ge=0)
     bounds: dict[str, tuple[float, float]] = Field(
         default_factory=lambda: {
@@ -91,8 +92,12 @@ class Question(BaseModel):
 
 class DecisionConfig(BaseModel):
     horizons_h: list[float] = Field(default_factory=lambda: [6, 12])
-    metric: Literal["abs_log_peak_ratio"] = "abs_log_peak_ratio"
+    metric: Literal["abs_log_peak_on_time", "abs_log_peak_ratio"] = "abs_log_peak_on_time"
+    peak_tolerance_h: float = Field(2, ge=0)
     min_win_share: float = Field(0.6, gt=0.5, le=1)
+    # A structure question is answered only if the pure GR4H simulation reaches, as a
+    # median, at least this share of the observed peaks (on time)
+    gr4h_min_sim_peak: float = Field(0.5, gt=0, le=1)
     questions: dict[str, Question] = Field(default_factory=dict)
 
 
@@ -114,6 +119,7 @@ class DiagConfig(BaseModel):
     future_windows_h: list[float] = Field(default_factory=lambda: [1, 3, 6, 12, 24])
     max_rounds: int = Field(3000, ge=10)
     keep_future_rain: bool = True
+    persistence: bool = True  # reference arm: the flow at t as the forecast
     gr4h: GR4HConfig = Field(default_factory=GR4HConfig)
     episodes: EpisodeConfig = Field(default_factory=EpisodeConfig)
     decision: DecisionConfig = Field(default_factory=DecisionConfig)
@@ -153,7 +159,8 @@ class DiagConfig(BaseModel):
 
     @property
     def arm_names(self) -> list[str]:
-        return list(self.lgbm_arms) + self.gr4h_arms
+        ref = [PERSISTENCE] if self.persistence else []
+        return ref + list(self.lgbm_arms) + self.gr4h_arms
 
     @property
     def max_horizon_h(self) -> float:
@@ -176,7 +183,10 @@ class DiagConfig(BaseModel):
 
 
 def split_arm(arm: str) -> tuple[str, str, str]:
-    """'aca9_oracle' -> ('lgbm', 'aca9', 'oracle'); 'gr4h_xema_sim' -> ('gr4h', 'xema', 'sim')."""
+    """'aca9_oracle' -> ('lgbm', 'aca9', 'oracle'); 'gr4h_xema_sim' -> ('gr4h', 'xema', 'sim');
+    'persistence' -> ('persistence', '', '')."""
+    if arm == PERSISTENCE:
+        return PERSISTENCE, "", ""
     if arm.startswith("gr4h_"):
         net, _, out = arm[len("gr4h_") :].rpartition("_")
         return "gr4h", net, out
