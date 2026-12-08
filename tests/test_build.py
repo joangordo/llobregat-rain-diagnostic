@@ -101,3 +101,72 @@ def test_build_from_a_fake_reference(monkeypatch, tmp_path):
     d.save(tmp_path / "out")
     back = DiagData.load(tmp_path / "out")
     assert back.params(6) == {"seed": 0}
+
+
+def _xema_fixed(holdout_gap=False):
+    """Deterministic XEMA series (the same on every call), optionally empty in the hold-out."""
+
+    def xema(root, st, cfg):
+        idx = pd.date_range("2009-06-01", "2011-06-01", freq="30min", tz="UTC")
+        r = np.random.default_rng(1 if st == "X1" else 2)
+        s = pd.Series(np.where(r.random(len(idx)) < 0.05, 1.0, 0.0), index=idx)
+        if st == "X2":
+            s = s.where(idx > pd.Timestamp("2010-09-01", tz="UTC"))
+        if holdout_gap:
+            s = s.where(idx < pd.Timestamp("2011-01-01", tz="UTC"))
+        return s
+
+    return xema
+
+
+def _cfg(tmp_path):
+    return DiagConfig.model_validate(
+        {
+            "source": {"project_dir": str(tmp_path / "ref")},
+            "outputs": str(tmp_path / "out"),
+            "networks": {
+                "aca9": {"label": "a", "kind": "aca_long"},
+                "xema": {"label": "x", "kind": "xema"},
+            },
+            "subbasin_areas_km2": {"alt_llobregat": 900, "anoia": 925},
+            "lgbm_arms": ["aca9_oracle", "xema_oracle"],
+            "decision": {"questions": {}},
+        }
+    )
+
+
+def test_export_holdout_keeps_the_gauges_and_the_series_of_the_build(monkeypatch, tmp_path):
+    import llobregat.dataset
+
+    from llobregat_diag.data import export_holdout_rain, holdout_file
+
+    data, holdout = _fake_reference(monkeypatch, tmp_path)
+    monkeypatch.setattr(llobregat.dataset, "rain_xema_30min", _xema_fixed())
+    cfg = _cfg(tmp_path)
+    build_from_project(cfg).save(cfg.data_path)
+    rep = export_holdout_rain(cfg, ["xema", "aca9"])
+    x = pd.read_parquet(holdout_file(cfg.data_path, "xema"))
+    old = pd.read_parquet(cfg.data_path / "rain_xema_subbasins.parquet")
+    # Same gauges (X2 left out by the build stays out), same columns, up to the dataset end
+    assert rep["xema"]["gauges"] == 1 and list(x.columns) == list(old.columns)
+    assert x.index.max() == data.index.max() and x.index.min() == old.index.min()
+    pd.testing.assert_frame_equal(x.loc[old.index], old, check_freq=False)
+    assert rep["xema"]["changed_before_holdout"] == 0
+    assert (x.index >= holdout).sum() > 0
+    # The diagnostic still loads (it does not read the new file) and stays before the hold-out
+    DiagData.load(cfg.data_path)
+
+
+def test_export_holdout_refuses_a_hold_out_without_readings(monkeypatch, tmp_path):
+    import llobregat.dataset
+    import pytest
+
+    from llobregat_diag.data import export_holdout_rain
+
+    _fake_reference(monkeypatch, tmp_path)
+    monkeypatch.setattr(llobregat.dataset, "rain_xema_30min", _xema_fixed())
+    cfg = _cfg(tmp_path)
+    build_from_project(cfg).save(cfg.data_path)
+    monkeypatch.setattr(llobregat.dataset, "rain_xema_30min", _xema_fixed(holdout_gap=True))
+    with pytest.raises(SystemExit, match="Download the readings"):
+        export_holdout_rain(cfg, ["xema"])

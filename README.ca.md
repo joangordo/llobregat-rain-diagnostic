@@ -173,6 +173,24 @@ hores en un portàtil; cada peça es desa en acabar, així que es pot aturar i r
 tipus de model (persistència, LightGBM, GR4H) té la seva pròpia empremta: si es canvia la
 configuració del GR4H, només es torna a calcular el GR4H.
 
+### Hold-out del model híbrid
+
+El diagnòstic no llegeix mai el hold-out. El model híbrid (llobregat-hybrid-forecasting) fa
+córrer el GR4H amb la pluja de la XEMA i també la necessita al seu hold-out, així que una
+comanda l'escriu en un fitxer a part que el diagnòstic no llegeix:
+
+```bash
+# al projecte de referència: lectures fins al final del hold-out (els anys que ja hi ha al
+# disc no s'actualitzen sense --overwrite)
+uv run llobregat xema data --stations-file data/raw/xema/stations_candidates.csv --start 2024-01-01 --overwrite
+# aquí
+uv run llobregat-diag export-holdout --networks xema
+```
+
+Escriu `outputs/data/rain_xema_subbasins_with_holdout.parquet` amb els pluviòmetres de l'últim
+`build`, comprova que la part d'abans del hold-out és la sèrie que va fer servir la validació
+creuada, i s'atura si alguna subconca té menys del 85 % del hold-out.
+
 ## Sortides (`outputs/`)
 
 | fitxer | contingut |

@@ -164,6 +164,24 @@ each piece is saved as it finishes, so it can be stopped and resumed. Each kind 
 (persistence, LightGBM, GR4H) has its own fingerprint: changing the GR4H settings recomputes
 only GR4H.
 
+### Hold-out of the hybrid model
+
+The diagnostic never reads the hold-out. The hybrid model (llobregat-hybrid-forecasting) runs
+GR4H on the XEMA rain and needs that rain in its hold-out too, so one command writes it to a
+separate file that the diagnostic does not read:
+
+```bash
+# in the reference project: readings up to the end of the hold-out (the years already on disk
+# are not refreshed unless --overwrite)
+uv run llobregat xema data --stations-file data/raw/xema/stations_candidates.csv --start 2024-01-01 --overwrite
+# here
+uv run llobregat-diag export-holdout --networks xema
+```
+
+It writes `outputs/data/rain_xema_subbasins_with_holdout.parquet` with the gauges of the last
+`build`, checks that the part before the hold-out is the series the cross-validation used, and
+stops if a sub-basin has less than 85 % of the hold-out.
+
 ## Outputs (`outputs/`)
 
 | file | content |

@@ -6,6 +6,10 @@ run         every arm on the floods (resumable; --arms and --horizons to run a p
 evaluate    scores per flood, paired comparisons and the answers (summary.md)
 figures     peak ratio per arm and the hydrograph of each flood
 demo        the whole diagnostic on a synthetic basin (no data needed, a few minutes)
+
+export-holdout  sub-basin rain of a network including the hold-out, for the single hold-out
+                run of llobregat-hybrid-forecasting (--networks, default xema). A separate
+                file: the diagnostic itself never reads the hold-out.
 """
 
 from __future__ import annotations
@@ -99,6 +103,24 @@ def cmd_figures(cfg: DiagConfig, args) -> None:
     print(f"{len(files)} figures in {cfg.out_path / 'figures'}")
 
 
+def cmd_export_holdout(cfg: DiagConfig, args) -> None:
+    from llobregat_diag.data import export_holdout_rain
+
+    rep = export_holdout_rain(cfg, args.networks or ["xema"])
+    for name, r in rep.items():
+        print(f"{name}: {r['file']}")
+        print(f"  {r['gauges']} gauges, {r['from']} to {r['to']}")
+        print(f"  hold-out from {r['holdout_start']}")
+        print(f"  coverage of the hold-out per sub-basin: {r['holdout_coverage']}")
+        if r["changed_before_holdout"] or r["only_one_before_holdout"]:
+            print(
+                f"  before the hold-out: {r['changed_before_holdout']:.4%} of values changed, "
+                f"{r['only_one_before_holdout']:.4%} present in only one series (see the log)"
+            )
+        else:
+            print("  before the hold-out: identical to the series of the build")
+
+
 def cmd_demo(cfg: DiagConfig | None, args) -> None:
     from llobregat_diag import evaluate, experiment, figures
     from llobregat_diag.synthetic import synthetic_config, synthetic_data
@@ -127,6 +149,7 @@ COMMANDS = {
     "evaluate": cmd_evaluate,
     "figures": cmd_figures,
     "demo": cmd_demo,
+    "export-holdout": cmd_export_holdout,
 }
 
 
@@ -142,6 +165,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--horizons", nargs="+", type=float, help="run only these horizons (run)")
     p.add_argument("--force", action="store_true", help="recompute pieces already saved (run)")
     p.add_argument("--out", default="outputs/demo", help="output folder (demo)")
+    p.add_argument("--networks", nargs="+", help="networks to export (export-holdout)")
     args = p.parse_args(argv)
     if args.command == "demo":
         cmd_demo(None, args)

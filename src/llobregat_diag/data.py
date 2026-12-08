@@ -18,6 +18,14 @@ networks of very different size on equal terms, the rain features are per sub-ba
 the basin, never per gauge (the published model also has per-gauge columns).
 
 Nothing on or after the first day of the reference hold-out is read into these files.
+
+`llobregat-diag export-holdout` is the one exception. It writes a separate file that the
+diagnostic never reads:
+
+  rain_<network>_subbasins_with_holdout.parquet
+                       the same sub-basin series, with the same gauges, from `start` to the
+                       end of the reference dataset (hold-out included), for the single
+                       hold-out run of llobregat-hybrid-forecasting
 """
 
 from __future__ import annotations
@@ -317,3 +325,116 @@ def build_from_project(cfg: DiagConfig) -> DiagData:
     )
     out.check_before_holdout()
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Rain of the hold-out (for llobregat-hybrid-forecasting only)
+# --------------------------------------------------------------------------- #
+WITH_HOLDOUT = "rain_{name}_subbasins_with_holdout.parquet"
+MIN_HOLDOUT_COVERAGE = 0.85
+
+
+def holdout_file(d: Path, name: str) -> Path:
+    return d / WITH_HOLDOUT.format(name=name)
+
+
+def _gauges_of(name: str, kind: str, codes: list[str], data, xema_root, grid, scfg):
+    """30-min rain of the given gauges of a network on `grid` (no coverage rule)."""
+    from llobregat.dataset import rain_xema_30min
+
+    if kind == "aca_long":
+        df = gauges_from_dataset(data).reindex(grid)
+    elif kind == "xema":
+        df = pd.DataFrame({st: rain_xema_30min(xema_root, st, scfg).reindex(grid) for st in codes})
+    else:
+        raise SystemExit(f"{name}: export the networks of a union one by one")
+    missing = [c for c in codes if c not in df.columns]
+    if missing:
+        raise SystemExit(f"{name}: gauges {missing} of the build are not available")
+    return df[codes]
+
+
+def export_holdout_rain(
+    cfg: DiagConfig, networks: list[str], min_coverage: float = MIN_HOLDOUT_COVERAGE
+) -> dict[str, dict]:
+    """Sub-basin rain of each network from `start` to the end of the reference dataset.
+
+    The gauges are those of the last `build` (meta.json), so the series up to the hold-out
+    is the one the cross-validation used; the part before the hold-out is checked against
+    rain_<network>_subbasins.parquet. Fails if a sub-basin covers less than `min_coverage`
+    of the hold-out (XEMA readings not downloaded up to its end).
+    """
+    from llobregat.config import load_station_config
+    from llobregat.experiment import dataset_folds, load_dataset
+
+    d = cfg.data_path
+    meta_f = d / "meta.json"
+    if not meta_f.exists():
+        raise SystemExit(f"Missing {meta_f}: run `llobregat-diag build` first")
+    meta = json.loads(meta_f.read_text(encoding="utf-8"))
+    project = cfg.project_path
+    scfg = load_station_config(project / cfg.source.station_config)
+    var = scfg.variant(cfg.source.variant)
+    data, _ = load_dataset(project / cfg.source.processed, scfg, var)
+    final = [f for f in dataset_folds(data, scfg, var) if f.name == "final"]
+    if not final:
+        raise SystemExit("The reference variant has no hold-out fold ('final')")
+    test = np.flatnonzero(final[0].test)
+    holdout_start, holdout_end = data.index[test[0]], data.index[test[-1]]
+    if pd.Timestamp(meta["holdout_start"]) != holdout_start:
+        raise SystemExit(
+            f"The hold-out of the reference moved ({meta['holdout_start']} -> "
+            f"{holdout_start}): rebuild the diagnostic data first"
+        )
+    start = pd.Timestamp(cfg.start, tz="UTC")
+    step = pd.Timedelta(minutes=scfg.resolution_min)
+    grid = pd.date_range(start, holdout_end, freq=step)
+    xema_root = project / cfg.source.xema_root
+    report = {}
+    for name in networks:
+        if name not in meta["networks"]:
+            raise SystemExit(f"Network {name} is not in the last build ({list(meta['networks'])})")
+        net = cfg.networks[name]
+        codes = meta["networks"][name]["gauges"]
+        g = _gauges_of(name, net.kind, codes, data, xema_root, grid, scfg)
+        sb = subbasin_means(g, scfg.rain.subbasins)
+        sb = sb[meta["networks"][name]["subbasins"]]
+        hold = sb.index >= holdout_start
+        cov = {c: round(coverage(sb.loc[hold, c]), 3) for c in sb.columns}
+        low = {c: v for c, v in cov.items() if v < min_coverage}
+        if low:
+            raise SystemExit(
+                f"{name}: sub-basins with little rain data in the hold-out {low} (needed "
+                f"{min_coverage:.0%}). Download the readings up to {holdout_end:%Y-%m-%d} "
+                "in the reference project first (see README, 'Hold-out of the hybrid model')."
+            )
+        # The part before the hold-out must be the series of the cross-validation
+        old_f = d / f"rain_{name}_subbasins.parquet"
+        old = pd.read_parquet(old_f)
+        old.columns = [c.removeprefix(SB_PREFIX) for c in old.columns]
+        new = sb.reindex(old.index)[old.columns]
+        both = old.notna() & new.notna()
+        diff = (old - new).abs().where(both)
+        changed = float((diff > 1e-6).to_numpy().sum() / max(int(both.to_numpy().sum()), 1))
+        only_one = float((old.notna() ^ new.notna()).to_numpy().mean())
+        if changed > 0 or only_one > 0:
+            log.warning(
+                "%s before the hold-out differs from the build: %.4f%% of values changed, "
+                "%.4f%% present in only one (readings revised since the build?)",
+                name,
+                100 * changed,
+                100 * only_one,
+            )
+        out_f = holdout_file(d, name)
+        sb.add_prefix(SB_PREFIX).to_parquet(out_f)
+        report[name] = {
+            "file": out_f,
+            "gauges": len(codes),
+            "from": sb.index.min(),
+            "to": sb.index.max(),
+            "holdout_start": holdout_start,
+            "holdout_coverage": cov,
+            "changed_before_holdout": changed,
+            "only_one_before_holdout": only_one,
+        }
+    return report
